@@ -9,22 +9,40 @@
  */
 
 import { DatabaseSync } from 'node:sqlite';
+import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
-import { fileURLToPath } from 'node:url';
-
-const SERVER_NAME = 'zotero_local';
-const SERVER_VERSION = '1.0.0';
-const PROTOCOL_VERSION = '2024-11-05';
-const SETTINGS_UI_URI = 'ui://zotero/settings.html';
-const WEB_API_ORIGIN = 'https://api.zotero.org';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PLUGIN_ROOT = path.resolve(__dirname, '..');
 const SETTINGS_HTML_PATH = path.join(PLUGIN_ROOT, 'ui', 'settings.html');
+const PDF_EXTRACTOR_PATH = path.join(__dirname, 'pdf_extractor.mjs');
+const PLUGIN_JSON_PATH = path.join(PLUGIN_ROOT, 'plugin.json');
+
+function loadPluginVersion() {
+  try {
+    if (fs.existsSync(PLUGIN_JSON_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(PLUGIN_JSON_PATH, 'utf8'));
+      if (typeof parsed?.version === 'string' && parsed.version.trim()) {
+        return parsed.version.trim();
+      }
+    }
+  } catch {}
+  return '1.0.0';
+}
+
+const SERVER_NAME = 'zotero_local';
+const SERVER_VERSION = loadPluginVersion();
+const PROTOCOL_VERSION = '2024-11-05';
+const SETTINGS_UI_URI = 'ui://zotero/settings.html';
+const WEB_API_ORIGIN = 'https://api.zotero.org';
+const GITHUB_REPO = 'RhLiu1999/agy-zotero';
+const GITHUB_REPO_URL = `https://github.com/${GITHUB_REPO}`;
 
 const DEFAULT_SETTINGS = {
   accessMode: 'read_only',
@@ -232,16 +250,7 @@ function stripHtml(text) {
   return decoded.replace(/\n{3,}/g, '\n\n').trim();
 }
 
-function detectZoteroDataDir(overrideDir = '') {
-  if (overrideDir) {
-    const p = path.resolve(overrideDir);
-    if (fs.existsSync(path.join(p, 'zotero.sqlite'))) return p;
-  }
-  if (process.env.ZOTERO_DATA_DIR) {
-    const p = path.resolve(process.env.ZOTERO_DATA_DIR);
-    if (fs.existsSync(path.join(p, 'zotero.sqlite'))) return p;
-  }
-
+function readZoteroPrefs() {
   const profileRoots = [];
   if (process.env.APPDATA) {
     profileRoots.push(path.join(process.env.APPDATA, 'Zotero', 'Zotero', 'Profiles'));
@@ -250,7 +259,10 @@ function detectZoteroDataDir(overrideDir = '') {
   profileRoots.push(path.join(home, 'Library', 'Application Support', 'Zotero', 'Profiles'));
   profileRoots.push(path.join(home, '.zotero', 'zotero'));
 
-  const prefRegex = /user_pref\("extensions\.zotero\.dataDir",\s*"([^"]+)"\);/;
+  const dataDirRegex = /user_pref\("extensions\.zotero\.dataDir",\s*"([^"]+)"\);/;
+  const baseAttachRegex = /user_pref\("extensions\.zotero\.baseAttachmentPath",\s*"([^"]+)"\);/;
+  const result = { dataDir: '', baseAttachmentPath: '' };
+
   for (const root of profileRoots) {
     if (!fs.existsSync(root)) continue;
     let entries = [];
@@ -265,20 +277,49 @@ function detectZoteroDataDir(overrideDir = '') {
       if (!fs.existsSync(prefsPath)) continue;
       try {
         const content = fs.readFileSync(prefsPath, 'utf8');
-        const match = prefRegex.exec(content);
-        if (match) {
-          const detected = match[1].replace(/\\\\/g, '\\');
-          if (fs.existsSync(path.join(detected, 'zotero.sqlite'))) {
-            return detected;
+        if (!result.dataDir) {
+          const m1 = dataDirRegex.exec(content);
+          if (m1) {
+            const candidate = m1[1].replace(/\\\\/g, '\\');
+            if (fs.existsSync(path.join(candidate, 'zotero.sqlite'))) {
+              result.dataDir = candidate;
+            }
           }
         }
+        if (!result.baseAttachmentPath) {
+          const m2 = baseAttachRegex.exec(content);
+          if (m2) {
+            result.baseAttachmentPath = m2[1].replace(/\\\\/g, '\\');
+          }
+        }
+        if (result.dataDir && result.baseAttachmentPath) return result;
       } catch {
         // Ignore unreadable prefs
       }
     }
   }
+  return result;
+}
 
-  return path.join(home, 'Zotero');
+function detectZoteroDataDir(overrideDir = '') {
+  if (overrideDir) {
+    const p = path.resolve(overrideDir);
+    if (fs.existsSync(path.join(p, 'zotero.sqlite'))) return p;
+  }
+  if (process.env.ZOTERO_DATA_DIR) {
+    const p = path.resolve(process.env.ZOTERO_DATA_DIR);
+    if (fs.existsSync(path.join(p, 'zotero.sqlite'))) return p;
+  }
+  const prefs = readZoteroPrefs();
+  if (prefs.dataDir) return prefs.dataDir;
+  return path.join(os.homedir(), 'Zotero');
+}
+
+function detectZoteroBaseAttachmentPath() {
+  if (process.env.ZOTERO_BASE_ATTACHMENT_PATH) {
+    return path.resolve(process.env.ZOTERO_BASE_ATTACHMENT_PATH);
+  }
+  return readZoteroPrefs().baseAttachmentPath || '';
 }
 
 class SQLiteSnapshotManager {
@@ -384,7 +425,7 @@ async function fetchJson(url, { headers = {}, method = 'GET', body = undefined, 
 
 async function verifyWebApiKey(apiKey) {
   if (!apiKey) {
-    return { valid: false, reason: 'Missing Web API Key' };
+    return { valid: false, reasonCode: 'missing_key', reason: 'Missing Web API Key' };
   }
   try {
     const res = await fetchJson(`${WEB_API_ORIGIN}/keys/current`, {
@@ -396,7 +437,7 @@ async function verifyWebApiKey(apiKey) {
       timeoutMs: 6000,
     });
     if (!res.ok || !res.json) {
-      return { valid: false, reason: `HTTP ${res.status}` };
+      return { valid: false, reasonCode: 'http_error', reason: `HTTP ${res.status}` };
     }
     return {
       valid: true,
@@ -405,8 +446,473 @@ async function verifyWebApiKey(apiKey) {
       access: res.json.access || {},
     };
   } catch (err) {
-    return { valid: false, reason: String(err?.message || err) };
+    return { valid: false, reasonCode: 'network_error', reason: String(err?.message || err) };
   }
+}
+
+function parseSemver(versionStr) {
+  const m = String(versionStr || '')
+    .trim()
+    .replace(/^v/i, '')
+    .match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/);
+  if (!m) return null;
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    pre: m[4] || '',
+  };
+}
+
+function compareSemver(a, b) {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) return 0;
+  for (const k of ['major', 'minor', 'patch']) {
+    if (pa[k] !== pb[k]) return pa[k] > pb[k] ? 1 : -1;
+  }
+  if (!pa.pre && !pb.pre) return 0;
+  if (!pa.pre) return 1;
+  if (!pb.pre) return -1;
+  return pa.pre === pb.pre ? 0 : pa.pre > pb.pre ? 1 : -1;
+}
+
+function parseIdentifier(raw) {
+  const input = String(raw || '').trim();
+  if (!input) {
+    throw new Error('Empty identifier');
+  }
+
+  // arXiv URL or prefix
+  const arxivUrlMatch = input.match(
+    /(?:https?:\/\/(?:export\.)?arxiv\.org\/(?:abs|pdf|html)\/|arxiv:\s*)((?:[a-z-]+(?:\.[A-Z]{2})?\/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?)(?:\.pdf)?(?:[?#].*)?$/i,
+  );
+  if (arxivUrlMatch) {
+    const id = arxivUrlMatch[1];
+    return { type: 'arxiv', value: id, baseId: id.replace(/v\d+$/i, ''), raw: input };
+  }
+
+  // arXiv DOI alias: 10.48550/arXiv.<id>
+  const arxivDoiMatch = input.match(
+    /(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:\s*)?10\.48550\/arxiv\.((?:[a-z-]+(?:\.[A-Z]{2})?\/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?)/i,
+  );
+  if (arxivDoiMatch) {
+    const id = arxivDoiMatch[1];
+    return { type: 'arxiv', value: id, baseId: id.replace(/v\d+$/i, ''), raw: input, doi: `10.48550/arXiv.${id}` };
+  }
+
+  // Bare arXiv ID (new YYMM.NNNNN or old cat/NNNNNNN)
+  const bareArxiv = input.match(/^(\d{4}\.\d{4,5}(?:v\d+)?|[a-z-]+(?:\.[A-Z]{2})?\/\d{7}(?:v\d+)?)$/i);
+  if (bareArxiv) {
+    const id = bareArxiv[1];
+    return { type: 'arxiv', value: id, baseId: id.replace(/v\d+$/i, ''), raw: input };
+  }
+
+  // DOI (URL, doi: prefix, or bare 10.xxxx/...)
+  const doiMatch = input.match(/^(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:\s*)?(10\.\d{4,9}\/[^\s]+)$/i);
+  if (doiMatch) {
+    const doi = doiMatch[1].replace(/[.,;)\]]+$/, '');
+    return { type: 'doi', value: doi, raw: input };
+  }
+
+  // PMCID
+  const pmcMatch = input.match(/^(?:https?:\/\/(?:pmc\.ncbi\.nlm\.nih\.gov|www\.ncbi\.nlm\.nih\.gov\/pmc)\/articles\/|pmcid:\s*)?(PMC\d+)\/?$/i);
+  if (pmcMatch) {
+    return { type: 'pmcid', value: pmcMatch[1].toUpperCase(), raw: input };
+  }
+
+  // PMID (explicit prefix, pubmed URL, or 5-9 digit number)
+  const pmidExplicit = input.match(/^(?:https?:\/\/pubmed\.ncbi\.nlm\.nih\.gov\/|pmid:\s*)(\d{1,10})\/?$/i);
+  if (pmidExplicit) {
+    return { type: 'pmid', value: pmidExplicit[1], raw: input };
+  }
+
+  // ISBN (explicit prefix or valid 10 / 13-digit ISBN pattern)
+  const isbnPrefix = input.match(/^isbn(?:-1[03])?:\s*([0-9Xx\-\s]+)$/i);
+  const compactDigits = (isbnPrefix ? isbnPrefix[1] : input).replace(/[\s-]/g, '').toUpperCase();
+  if (/^(?:97[89]\d{10}|\d{9}[\dX])$/.test(compactDigits)) {
+    if (isbnPrefix || compactDigits.length === 13 || /X$/.test(compactDigits) || input.includes('-')) {
+      return { type: 'isbn', value: compactDigits, raw: input };
+    }
+  }
+
+  // Pure numeric fallback 5-9 digits -> PMID
+  if (/^\d{5,9}$/.test(input)) {
+    return { type: 'pmid', value: input, raw: input };
+  }
+
+  throw new Error(
+    `Unsupported identifier format: "${input}". Supported formats: DOI (10.xxxx/...), arXiv ID (e.g. 2401.12345), PMID, PMCID (PMC...), or ISBN.`,
+  );
+}
+
+function reconstructOpenAlexAbstract(invertedIndex) {
+  if (!invertedIndex || typeof invertedIndex !== 'object') return '';
+  const words = [];
+  for (const [token, positions] of Object.entries(invertedIndex)) {
+    if (!Array.isArray(positions)) continue;
+    for (const pos of positions) {
+      words[pos] = token;
+    }
+  }
+  return words.filter(Boolean).join(' ').trim();
+}
+
+function extractXmlTag(xml, tagName) {
+  const re = new RegExp(`<${tagName}\\b[^>]*>([\\s\\S]*?)<\\/${tagName}>`, 'i');
+  const m = re.exec(xml);
+  return m ? stripHtml(m[1]).replace(/\s+/g, ' ').trim() : '';
+}
+
+function extractAllXmlTags(xml, tagName) {
+  const re = new RegExp(`<${tagName}\\b[^>]*>([\\s\\S]*?)<\\/${tagName}>`, 'gi');
+  const out = [];
+  let m;
+  while ((m = re.exec(xml)) !== null) {
+    out.push(m[1]);
+  }
+  return out;
+}
+
+async function fetchMetadataByDoi(doi) {
+  let meta = null;
+  try {
+    const cr = await fetchJson(`https://api.crossref.org/works/${encodeURIComponent(doi)}`, {
+      headers: { Accept: 'application/json', 'User-Agent': `agy-zotero/${SERVER_VERSION}` },
+      timeoutMs: 8000,
+    });
+    if (cr.ok && cr.json?.message) {
+      const m = cr.json.message;
+      const typeMap = {
+        'journal-article': 'journalArticle',
+        'proceedings-article': 'conferencePaper',
+        'posted-content': 'preprint',
+        'book-chapter': 'bookSection',
+        book: 'book',
+        monograph: 'book',
+        report: 'report',
+        dissertation: 'thesis',
+      };
+      const itemType = typeMap[m.type] || 'journalArticle';
+      const title = (Array.isArray(m.title) ? m.title[0] : m.title) || '';
+      const creators = (m.author || [])
+        .map((a) => {
+          if (a.name) return { creatorType: 'author', name: a.name };
+          if (a.family || a.given) {
+            return { creatorType: 'author', firstName: a.given || '', lastName: a.family || '' };
+          }
+          return null;
+        })
+        .filter(Boolean);
+      const dateParts =
+        m.published?.['date-parts']?.[0] ||
+        m['published-print']?.['date-parts']?.[0] ||
+        m['published-online']?.['date-parts']?.[0] ||
+        m.issued?.['date-parts']?.[0] ||
+        [];
+      const venue = (Array.isArray(m['container-title']) ? m['container-title'][0] : m['container-title']) || '';
+      const abstractNote = m.abstract ? stripHtml(m.abstract) : '';
+      meta = {
+        source: 'crossref',
+        itemType,
+        title: stripHtml(title),
+        creators,
+        date: dateParts.length ? [String(dateParts[0]), ...dateParts.slice(1).map((p) => String(p).padStart(2, '0'))].join('-') : '',
+        ...(itemType === 'conferencePaper'
+          ? { proceedingsTitle: venue }
+          : itemType === 'bookSection'
+            ? { bookTitle: venue }
+            : itemType === 'preprint'
+              ? { repository: venue || m.publisher || '' }
+              : { publicationTitle: venue }),
+        volume: m.volume || '',
+        issue: m.issue || '',
+        pages: m.page || '',
+        ISSN: Array.isArray(m.ISSN) ? m.ISSN[0] || '' : '',
+        ISBN: Array.isArray(m.ISBN) ? m.ISBN[0] || '' : '',
+        publisher: m.publisher || '',
+        DOI: m.DOI || doi,
+        url: m.URL || `https://doi.org/${m.DOI || doi}`,
+        abstractNote,
+      };
+    }
+  } catch {}
+
+  if (!meta || !meta.abstractNote) {
+    try {
+      const oa = await fetchJson(`https://api.openalex.org/works/https://doi.org/${encodeURIComponent(doi)}`, {
+        headers: { Accept: 'application/json', 'User-Agent': `agy-zotero/${SERVER_VERSION}` },
+        timeoutMs: 8000,
+      });
+      if (oa.ok && oa.json) {
+        const w = oa.json;
+        const oaAbstract = reconstructOpenAlexAbstract(w.abstract_inverted_index);
+        if (!meta) {
+          const itemType = w.type === 'preprint' ? 'preprint' : w.type === 'book' ? 'book' : 'journalArticle';
+          const venue = w.primary_location?.source?.display_name || '';
+          meta = {
+            source: 'openalex',
+            itemType,
+            title: w.title || w.display_name || '',
+            creators: (w.authorships || [])
+              .map((au) => {
+                const name = au.author?.display_name || '';
+                if (!name) return null;
+                const parts = name.trim().split(/\s+/);
+                const lastName = parts.pop() || name;
+                const firstName = parts.join(' ');
+                return { creatorType: 'author', firstName, lastName };
+              })
+              .filter(Boolean),
+            date: w.publication_date || (w.publication_year ? String(w.publication_year) : ''),
+            ...(itemType === 'preprint' ? { repository: venue } : { publicationTitle: venue }),
+            volume: w.biblio?.volume || '',
+            issue: w.biblio?.issue || '',
+            pages: [w.biblio?.first_page, w.biblio?.last_page].filter(Boolean).join('-'),
+            DOI: (w.doi || '').replace(/^https?:\/\/doi\.org\//i, '') || doi,
+            url: w.primary_location?.landing_page_url || `https://doi.org/${doi}`,
+            abstractNote: oaAbstract,
+          };
+        } else if (oaAbstract) {
+          meta.abstractNote = oaAbstract;
+        }
+      }
+    } catch {}
+  }
+
+  if (!meta || !meta.title) {
+    throw new Error(`Could not resolve metadata for DOI "${doi}" from Crossref or OpenAlex.`);
+  }
+  return meta;
+}
+
+async function fetchMetadataByArxiv(arxivId, explicitDoi = '') {
+  const url = `https://export.arxiv.org/api/query?id_list=${encodeURIComponent(arxivId)}`;
+  const res = await fetchJson(url, {
+    headers: { Accept: 'application/atom+xml', 'User-Agent': `agy-zotero/${SERVER_VERSION}` },
+    timeoutMs: 10000,
+  });
+  if (!res.ok || !res.text) {
+    throw new Error(`arXiv API request failed (${res.status}) for "${arxivId}".`);
+  }
+  const entryMatch = /<entry>([\s\S]*?)<\/entry>/i.exec(res.text);
+  if (!entryMatch) {
+    throw new Error(`No arXiv entry found for "${arxivId}".`);
+  }
+  const entry = entryMatch[1];
+  const title = extractXmlTag(entry, 'title');
+  if (!title || /^Error$/i.test(title)) {
+    throw new Error(`arXiv entry not found for "${arxivId}".`);
+  }
+  const summary = extractXmlTag(entry, 'summary');
+  const published = extractXmlTag(entry, 'published');
+  const idUrl = extractXmlTag(entry, 'id');
+  const doiTag = extractXmlTag(entry, 'arxiv:doi');
+  const cleanId = idUrl.replace(/^https?:\/\/arxiv\.org\/abs\//i, '') || arxivId;
+  const baseId = cleanId.replace(/v\d+$/i, '');
+
+  const creators = extractAllXmlTags(entry, 'author')
+    .map((block) => extractXmlTag(block, 'name'))
+    .filter(Boolean)
+    .map((fullName) => {
+      const parts = fullName.trim().split(/\s+/);
+      const lastName = parts.pop() || fullName;
+      const firstName = parts.join(' ');
+      return { creatorType: 'author', firstName, lastName };
+    });
+
+  return {
+    source: 'arxiv',
+    itemType: 'preprint',
+    title,
+    creators,
+    date: published ? published.slice(0, 10) : '',
+    repository: 'arXiv',
+    archiveID: `arXiv:${cleanId}`,
+    DOI: doiTag || explicitDoi || `10.48550/arXiv.${baseId}`,
+    url: idUrl || `https://arxiv.org/abs/${cleanId}`,
+    abstractNote: summary,
+    extra: `arXiv:${cleanId}`,
+  };
+}
+
+async function fetchMetadataByPmid(pmid) {
+  const url = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pubmed&id=${encodeURIComponent(pmid)}&retmode=xml`;
+  const res = await fetchJson(url, {
+    headers: { Accept: 'application/xml', 'User-Agent': `agy-zotero/${SERVER_VERSION}` },
+    timeoutMs: 10000,
+  });
+  if (!res.ok || !res.text) {
+    throw new Error(`PubMed API request failed (${res.status}) for PMID "${pmid}".`);
+  }
+  const articleMatch = /<PubmedArticle>([\s\S]*?)<\/PubmedArticle>/i.exec(res.text);
+  if (!articleMatch) {
+    throw new Error(`No PubMed record found for PMID "${pmid}".`);
+  }
+  const xml = articleMatch[1];
+  const title = extractXmlTag(xml, 'ArticleTitle').replace(/\.$/, '');
+  if (!title) {
+    throw new Error(`PubMed record missing title for PMID "${pmid}".`);
+  }
+
+  const abstractParts = extractAllXmlTags(xml, 'AbstractText').map((part) => stripHtml(part).replace(/\s+/g, ' ').trim());
+  const abstractNote = abstractParts.filter(Boolean).join('\n\n');
+
+  const creators = extractAllXmlTags(xml, 'Author')
+    .map((block) => {
+      const collective = extractXmlTag(block, 'CollectiveName');
+      if (collective) return { creatorType: 'author', name: collective };
+      const lastName = extractXmlTag(block, 'LastName');
+      const firstName = extractXmlTag(block, 'ForeName');
+      if (!lastName && !firstName) return null;
+      return { creatorType: 'author', firstName, lastName };
+    })
+    .filter(Boolean);
+
+  const journalBlock = /<Journal>([\s\S]*?)<\/Journal>/i.exec(xml)?.[1] || '';
+  const publicationTitle = extractXmlTag(journalBlock, 'Title') || extractXmlTag(xml, 'MedlineTA');
+  const volume = extractXmlTag(journalBlock, 'Volume');
+  const issue = extractXmlTag(journalBlock, 'Issue');
+  const issn = extractXmlTag(journalBlock, 'ISSN');
+  const pubDateBlock = /<PubDate>([\s\S]*?)<\/PubDate>/i.exec(journalBlock)?.[1] || '';
+  const year = extractXmlTag(pubDateBlock, 'Year');
+  const month = extractXmlTag(pubDateBlock, 'Month');
+  const day = extractXmlTag(pubDateBlock, 'Day');
+  const date = [year, month, day].filter(Boolean).join(' ');
+  const pages = extractXmlTag(xml, 'MedlinePgn');
+
+  const doiMatch = /<ArticleId\s+IdType="doi">([\s\S]*?)<\/ArticleId>/i.exec(xml);
+  const pmcMatch = /<ArticleId\s+IdType="pmc">([\s\S]*?)<\/ArticleId>/i.exec(xml);
+  const doi = doiMatch ? stripHtml(doiMatch[1]).trim() : '';
+  const pmcid = pmcMatch ? stripHtml(pmcMatch[1]).trim() : '';
+  const extraParts = [`PMID: ${pmid}`];
+  if (pmcid) extraParts.push(`PMCID: ${pmcid}`);
+
+  return {
+    source: 'pubmed',
+    itemType: 'journalArticle',
+    title,
+    creators,
+    date,
+    publicationTitle,
+    volume,
+    issue,
+    pages,
+    ISSN: issn,
+    DOI: doi,
+    url: `https://pubmed.ncbi.nlm.nih.gov/${pmid}/`,
+    abstractNote,
+    extra: extraParts.join('\n'),
+  };
+}
+
+async function fetchMetadataByPmcid(pmcid) {
+  const searchUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&term=${encodeURIComponent(`${pmcid}[pmc]`)}&retmode=json`;
+  const res = await fetchJson(searchUrl, {
+    headers: { Accept: 'application/json', 'User-Agent': `agy-zotero/${SERVER_VERSION}` },
+    timeoutMs: 8000,
+  });
+  const pmid = res.json?.esearchresult?.idlist?.[0];
+  if (!pmid) {
+    throw new Error(`Could not resolve PubMed ID for PMCID "${pmcid}".`);
+  }
+  const meta = await fetchMetadataByPmid(pmid);
+  if (!meta.extra.includes(pmcid)) {
+    meta.extra = [meta.extra, `PMCID: ${pmcid}`].filter(Boolean).join('\n');
+  }
+  return meta;
+}
+
+async function fetchMetadataByIsbn(isbn) {
+  const url = `https://openlibrary.org/api/books?bibkeys=ISBN:${encodeURIComponent(isbn)}&format=json&jscmd=data`;
+  const res = await fetchJson(url, {
+    headers: { Accept: 'application/json', 'User-Agent': `agy-zotero/${SERVER_VERSION}` },
+    timeoutMs: 8000,
+  });
+  const record = res.ok && res.json ? res.json[`ISBN:${isbn}`] : null;
+  if (record && record.title) {
+    const creators = (record.authors || [])
+      .map((a) => {
+        const name = a.name || '';
+        if (!name) return null;
+        const parts = name.trim().split(/\s+/);
+        const lastName = parts.pop() || name;
+        const firstName = parts.join(' ');
+        return { creatorType: 'author', firstName, lastName };
+      })
+      .filter(Boolean);
+    return {
+      source: 'openlibrary',
+      itemType: 'book',
+      title: record.title + (record.subtitle ? `: ${record.subtitle}` : ''),
+      creators,
+      date: record.publish_date || '',
+      publisher: (record.publishers || []).map((p) => p.name).filter(Boolean).join(', '),
+      place: (record.publish_places || []).map((p) => p.name).filter(Boolean).join(', '),
+      ISBN: isbn,
+      numPages: record.number_of_pages ? String(record.number_of_pages) : '',
+      url: record.url || `https://openlibrary.org/isbn/${isbn}`,
+    };
+  }
+  throw new Error(`Could not resolve metadata for ISBN "${isbn}" from Open Library.`);
+}
+
+async function resolveIdentifierMetadata(parsed) {
+  switch (parsed.type) {
+    case 'doi':
+      return await fetchMetadataByDoi(parsed.value);
+    case 'arxiv':
+      return await fetchMetadataByArxiv(parsed.value, parsed.doi || '');
+    case 'pmid':
+      return await fetchMetadataByPmid(parsed.value);
+    case 'pmcid':
+      return await fetchMetadataByPmcid(parsed.value);
+    case 'isbn':
+      return await fetchMetadataByIsbn(parsed.value);
+    default:
+      throw new Error(`Unsupported identifier type: ${parsed.type}`);
+  }
+}
+
+let _pdftotextAvailable = null;
+
+function hasPdftotext() {
+  if (process.env.AGY_ZOTERO_DISABLE_PDFTOTEXT === '1') return false;
+  if (_pdftotextAvailable !== null) return _pdftotextAvailable;
+  try {
+    execFileSync('pdftotext', ['-v'], { stdio: 'ignore', timeout: 3000 });
+    _pdftotextAvailable = true;
+  } catch (err) {
+    _pdftotextAvailable = err?.code !== 'ENOENT';
+  }
+  return _pdftotextAvailable;
+}
+
+function extractPdfWithPdftotext(pdfPath) {
+  const text = execFileSync('pdftotext', ['-enc', 'UTF-8', pdfPath, '-'], {
+    encoding: 'utf8',
+    maxBuffer: 50 * 1024 * 1024,
+    timeout: 20000,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  const pages = text.split('\f').map((p) => p.trim());
+  if (pages.length > 1 && pages[pages.length - 1] === '') {
+    pages.pop();
+  }
+  return { totalPages: pages.length, pages, extractor: 'pdftotext' };
+}
+
+async function extractPdfWithBuiltin(pdfPath) {
+  if (!fs.existsSync(PDF_EXTRACTOR_PATH)) {
+    throw new Error(`Bundled PDF extractor not found at ${PDF_EXTRACTOR_PATH}`);
+  }
+  const mod = await import(pathToFileURL(PDF_EXTRACTOR_PATH).href);
+  const res = await mod.extractPdfPages(pdfPath);
+  return {
+    totalPages: res.totalPages || (res.pages ? res.pages.length : 0),
+    pages: Array.isArray(res.pages) ? res.pages : [],
+    extractor: 'builtin_pdfjs',
+  };
 }
 
 class ZoteroService {
@@ -793,13 +1299,29 @@ class ZoteroService {
         const fname = rawPath.slice('storage:'.length);
         return path.join(dataDir, 'storage', attachmentKey, fname);
       }
+      if (rawPath.startsWith('attachments:')) {
+        const baseAttach = detectZoteroBaseAttachmentPath();
+        const rel = rawPath.slice('attachments:'.length).replace(/^[/\\]+/, '');
+        if (baseAttach) {
+          return path.resolve(baseAttach, rel);
+        }
+        return path.resolve(dataDir, rel);
+      }
+      if (rawPath.startsWith('file://')) {
+        try {
+          return fileURLToPath(rawPath);
+        } catch {}
+      }
       if (path.isAbsolute(rawPath)) return rawPath;
     }
     const folder = path.join(dataDir, 'storage', attachmentKey);
     if (fs.existsSync(folder)) {
       try {
-        const pdf = fs.readdirSync(folder).find((f) => f.toLowerCase().endsWith('.pdf'));
+        const files = fs.readdirSync(folder);
+        const pdf = files.find((f) => f.toLowerCase().endsWith('.pdf'));
         if (pdf) return path.join(folder, pdf);
+        const doc = files.find((f) => /\.(html?|txt|md|epub)$/i.test(f));
+        if (doc) return path.join(folder, doc);
       } catch {}
     }
     return null;
@@ -828,6 +1350,8 @@ class ZoteroService {
           : localWriteReady || webApiConfigured;
 
     const out = {
+      plugin_version: SERVER_VERSION,
+      repo_url: GITHUB_REPO_URL,
       backend,
       accessMode: s.accessMode,
       permissions: s.permissions,
@@ -1044,11 +1568,13 @@ class ZoteroService {
           if (cdata.itemType === 'note') {
             notes.push({ key: ckey, text: stripHtml(cdata.note || '') });
           } else if (cdata.itemType === 'attachment') {
+            const localPath = this.resolveAttachmentPath(dataDir, ckey, cdata.path || cdata.filename);
             attachments.push({
               key: ckey,
               title: cdata.title || '',
               contentType: cdata.contentType || '',
-              local_path: this.resolveAttachmentPath(dataDir, ckey, cdata.path || cdata.filename),
+              local_path: localPath,
+              file_exists: Boolean(localPath && fs.existsSync(localPath)),
             });
             const attChildren = (await fetchOne(`/items/${encodeURIComponent(ckey)}/children`)) || [];
             for (const ac of attChildren) {
@@ -1116,10 +1642,12 @@ class ZoteroService {
       const attachments = [];
       const annotations = [];
       for (const a of arows) {
+        const localPath = this.resolveAttachmentPath(dataDir, a.key, a.path);
         attachments.push({
           key: a.key,
           contentType: a.contentType || '',
-          local_path: this.resolveAttachmentPath(dataDir, a.key, a.path),
+          local_path: localPath,
+          file_exists: Boolean(localPath && fs.existsSync(localPath)),
         });
         const annRows = db
           .prepare(
@@ -1320,70 +1848,310 @@ class ZoteroService {
     });
   }
 
-  async getFulltext(itemKey, maxChars) {
+  async _extractPdfCached(pdfPath) {
+    const stat = fs.statSync(pdfPath);
+    const cacheDir = path.join(this.settingsStore.dataDir, 'pdf_cache');
+    const hash = crypto.createHash('sha256').update(pdfPath).digest('hex').slice(0, 24);
+    const cachePath = path.join(cacheDir, `${hash}.json`);
+
+    try {
+      if (fs.existsSync(cachePath)) {
+        const cached = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+        if (
+          cached &&
+          cached.path === pdfPath &&
+          cached.mtimeMs === stat.mtimeMs &&
+          cached.size === stat.size &&
+          Array.isArray(cached.pages)
+        ) {
+          return { ...cached, cacheHit: true };
+        }
+      }
+    } catch {}
+
+    let extracted = null;
+    if (hasPdftotext()) {
+      try {
+        extracted = extractPdfWithPdftotext(pdfPath);
+      } catch {
+        extracted = null;
+      }
+    }
+    if (!extracted) {
+      extracted = await extractPdfWithBuiltin(pdfPath);
+    }
+
+    const record = {
+      path: pdfPath,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      totalPages: extracted.totalPages,
+      pages: extracted.pages,
+      extractor: extracted.extractor,
+    };
+
+    try {
+      fs.mkdirSync(cacheDir, { recursive: true });
+      const tmp = `${cachePath}.tmp.${process.pid}.${Date.now()}`;
+      fs.writeFileSync(tmp, JSON.stringify(record), 'utf8');
+      fs.renameSync(tmp, cachePath);
+    } catch {}
+
+    return { ...record, cacheHit: false };
+  }
+
+  _resolveAttachmentCandidates(itemKey, detail, dataDir) {
+    const attachments = [];
+    if (detail && !detail.error) {
+      if (detail.itemType === 'attachment') {
+        const rawPath = detail.fields?.path || detail.fields?.filename || '';
+        const localPath = this.resolveAttachmentPath(dataDir, itemKey, rawPath);
+        attachments.push({
+          key: itemKey,
+          contentType: detail.fields?.contentType || '',
+          local_path: localPath,
+          file_exists: Boolean(localPath && fs.existsSync(localPath)),
+        });
+      }
+      for (const att of detail.attachments || []) {
+        attachments.push(att);
+      }
+    }
+
+    if (!attachments.length && fs.existsSync(path.join(dataDir, 'zotero.sqlite'))) {
+      try {
+        this.snapshot.withDb(dataDir, this.settingsStore.current.sqliteSnapshotTtlSeconds, (db) => {
+          const selfAtt = db
+            .prepare(
+              `SELECT i.key, a.contentType, a.path
+               FROM itemAttachments a
+               JOIN items i ON a.itemID = i.itemID
+               WHERE i.key = ? AND i.itemID NOT IN (SELECT itemID FROM deletedItems)`,
+            )
+            .get(itemKey);
+          if (selfAtt) {
+            const localPath = this.resolveAttachmentPath(dataDir, selfAtt.key, selfAtt.path);
+            attachments.push({
+              key: selfAtt.key,
+              contentType: selfAtt.contentType || '',
+              local_path: localPath,
+              file_exists: Boolean(localPath && fs.existsSync(localPath)),
+            });
+          }
+        });
+      } catch {}
+    }
+
+    const primaryPdf =
+      attachments.find(
+        (a) =>
+          a.file_exists &&
+          (a.contentType === 'application/pdf' || String(a.local_path || '').toLowerCase().endsWith('.pdf')),
+      ) ||
+      attachments.find(
+        (a) =>
+          a.contentType === 'application/pdf' || String(a.local_path || '').toLowerCase().endsWith('.pdf'),
+      ) ||
+      attachments[0] ||
+      null;
+
+    return { attachments, primaryPdf };
+  }
+
+  _paginateText(fullText, { offset = 0, limit }) {
+    const totalChars = fullText.length;
+    const safeOffset = Math.max(0, Math.min(totalChars, Math.trunc(Number(offset) || 0)));
+    const sliced = fullText.slice(safeOffset, safeOffset + limit);
+    const nextOffset = safeOffset + sliced.length;
+    const hasMore = nextOffset < totalChars;
+    return {
+      offset: safeOffset,
+      returned_chars: sliced.length,
+      total_chars: totalChars,
+      truncated: safeOffset > 0 || hasMore,
+      has_more: hasMore,
+      next_offset: hasMore ? nextOffset : null,
+      content: sliced,
+    };
+  }
+
+  async getFulltext(itemKey, optionsOrMaxChars = {}) {
+    const opts =
+      typeof optionsOrMaxChars === 'number' || optionsOrMaxChars === undefined
+        ? { max_chars: optionsOrMaxChars }
+        : optionsOrMaxChars || {};
     const s = this.settingsStore.current;
-    const lim = clampInt(maxChars ?? s.maxFulltextChars, 500, 100000, s.maxFulltextChars);
+    const lim = clampInt(opts.max_chars ?? s.maxFulltextChars, 500, 100000, s.maxFulltextChars);
+    const offset = clampInt(opts.offset ?? 0, 0, 10_000_000, 0);
+    const startPage = opts.start_page ? clampInt(opts.start_page, 1, 100000, 1) : null;
+    const endPage = opts.end_page ? clampInt(opts.end_page, 1, 100000, 1) : null;
+    const preferPdf = Boolean(opts.prefer_pdf_extraction || startPage || endPage);
+
+    const dataDir = this.getDataDir();
     const backend = await this.resolveReadBackend();
 
-    if (backend === 'local_api' || backend === 'web_api') {
-      const fetchOne = async (p) =>
-        backend === 'local_api'
-          ? await this.localApiRequest(p, null, 5000)
-          : (await this.webApiRequest(p).catch(() => ({ json: null }))).json;
+    let detail = null;
+    try {
+      detail = await this.getItem(itemKey);
+    } catch {}
+    const { attachments, primaryPdf } = this._resolveAttachmentCandidates(itemKey, detail, dataDir);
+    const pdfPath = primaryPdf?.local_path || null;
+    const fileExists = Boolean(pdfPath && fs.existsSync(pdfPath));
 
-      const ft = await fetchOne(`/items/${encodeURIComponent(itemKey)}/fulltext`);
-      if (ft && ft.content) {
-        return {
-          backend,
-          item_key: itemKey,
-          total_chars: ft.content.length,
-          truncated: ft.content.length > lim,
-          content: ft.content.slice(0, lim),
-        };
+    // Tier 1: Zotero indexed fulltext (Local/Web API or .zotero-ft-cache) unless page-mode / forced extraction
+    if (!preferPdf) {
+      if (backend === 'local_api' || backend === 'web_api') {
+        const fetchOne = async (p) =>
+          backend === 'local_api'
+            ? await this.localApiRequest(p, null, 5000)
+            : (await this.webApiRequest(p).catch(() => ({ json: null }))).json;
+
+        const ft = await fetchOne(`/items/${encodeURIComponent(itemKey)}/fulltext`);
+        if (ft && ft.content) {
+          return {
+            backend,
+            source: 'zotero_indexed_api',
+            item_key: itemKey,
+            attachment_key: primaryPdf?.key || null,
+            pdf_path: pdfPath,
+            file_exists: fileExists,
+            ...this._paginateText(ft.content, { offset, limit: lim }),
+          };
+        }
+        const children = (await fetchOne(`/items/${encodeURIComponent(itemKey)}/children`)) || [];
+        for (const ch of children) {
+          if (ch.data?.itemType === 'attachment' && ch.data?.key) {
+            const attFt = await fetchOne(`/items/${encodeURIComponent(ch.data.key)}/fulltext`);
+            if (attFt && attFt.content) {
+              const attInfo = attachments.find((a) => a.key === ch.data.key);
+              const attPath = attInfo?.local_path || pdfPath;
+              return {
+                backend,
+                source: 'zotero_indexed_api',
+                item_key: itemKey,
+                attachment_key: ch.data.key,
+                pdf_path: attPath,
+                file_exists: Boolean(attPath && fs.existsSync(attPath)),
+                ...this._paginateText(attFt.content, { offset, limit: lim }),
+              };
+            }
+          }
+        }
       }
-      const children = (await fetchOne(`/items/${encodeURIComponent(itemKey)}/children`)) || [];
-      for (const ch of children) {
-        if (ch.data?.itemType === 'attachment' && ch.data?.key) {
-          const attFt = await fetchOne(`/items/${encodeURIComponent(ch.data.key)}/fulltext`);
-          if (attFt && attFt.content) {
+
+      const candidateKeys = [itemKey, ...attachments.map((a) => a.key).filter(Boolean)];
+      for (const k of candidateKeys) {
+        const cacheFile = path.join(dataDir, 'storage', k, '.zotero-ft-cache');
+        if (fs.existsSync(cacheFile)) {
+          const text = fs.readFileSync(cacheFile, 'utf8');
+          if (text.trim()) {
+            const attInfo = attachments.find((a) => a.key === k);
+            const attPath = attInfo?.local_path || pdfPath;
             return {
-              backend,
+              backend: backend === 'local_api' ? 'local_api' : 'sqlite_fallback',
+              source: 'zotero_ft_cache',
               item_key: itemKey,
-              attachment_key: ch.data.key,
-              total_chars: attFt.content.length,
-              truncated: attFt.content.length > lim,
-              content: attFt.content.slice(0, lim),
+              attachment_key: k,
+              pdf_path: attPath,
+              file_exists: Boolean(attPath && fs.existsSync(attPath)),
+              ...this._paginateText(text, { offset, limit: lim }),
             };
           }
         }
       }
     }
 
-    const dataDir = this.getDataDir();
-    const candidateKeys = [itemKey];
-    try {
-      const detail = await this.getItem(itemKey);
-      for (const att of detail.attachments || []) {
-        if (att.key) candidateKeys.push(att.key);
-      }
-    } catch {}
+    // Tier 2: Direct local PDF extraction (pdftotext or pre-bundled pdfjs) + local disk cache
+    if (fileExists && pdfPath.toLowerCase().endsWith('.pdf')) {
+      try {
+        const pdfData = await this._extractPdfCached(pdfPath);
+        const totalPages = pdfData.totalPages || pdfData.pages.length;
+        const nonWsChars = pdfData.pages.join('').replace(/\s+/g, '').length;
 
-    for (const k of candidateKeys) {
-      const cacheFile = path.join(dataDir, 'storage', k, '.zotero-ft-cache');
-      if (fs.existsSync(cacheFile)) {
-        const text = fs.readFileSync(cacheFile, 'utf8');
+        if (nonWsChars < 40) {
+          return {
+            backend,
+            source: 'scanned_pdf_fallback',
+            is_scanned_pdf: true,
+            item_key: itemKey,
+            attachment_key: primaryPdf?.key || null,
+            pdf_path: pdfPath,
+            file_exists: true,
+            total_pages: totalPages,
+            hint: 'This PDF appears to be scanned or image-only with no extractable text layer. Use read_file on pdf_path to inspect it visually.',
+          };
+        }
+
+        let formattedText = '';
+        let pageRange = null;
+        if (startPage || endPage) {
+          const sPage = Math.max(1, Math.min(totalPages, startPage || 1));
+          const ePage = Math.max(sPage, Math.min(totalPages, endPage || totalPages));
+          pageRange = `${sPage}-${ePage}`;
+          const chunks = [];
+          for (let p = sPage; p <= ePage; p++) {
+            chunks.push(`--- Page ${p} / ${totalPages} ---\n${pdfData.pages[p - 1] || ''}`);
+          }
+          formattedText = chunks.join('\n\n');
+        } else {
+          formattedText = pdfData.pages
+            .map((txt, idx) => `--- Page ${idx + 1} ---\n${txt}`)
+            .join('\n\n');
+        }
+
         return {
-          backend: 'sqlite_fallback',
+          backend,
+          source: 'pdf_extraction',
+          extractor: pdfData.extractor,
+          cache_hit: pdfData.cacheHit,
           item_key: itemKey,
-          attachment_key: k,
-          total_chars: text.length,
-          truncated: text.length > lim,
-          content: text.slice(0, lim),
+          attachment_key: primaryPdf?.key || null,
+          pdf_path: pdfPath,
+          file_exists: true,
+          total_pages: totalPages,
+          ...(pageRange ? { page_range: pageRange } : {}),
+          ...this._paginateText(formattedText, { offset, limit: lim }),
+        };
+      } catch (err) {
+        return {
+          error: `PDF extraction failed: ${err?.message || String(err)}`,
+          backend,
+          item_key: itemKey,
+          attachment_key: primaryPdf?.key || null,
+          pdf_path: pdfPath,
+          file_exists: true,
+          hint: 'Use read_file on pdf_path directly to inspect the PDF.',
         };
       }
     }
+
+    // Plain-text / HTML local attachment fallback
+    if (fileExists && /\.(txt|md|html?)$/i.test(pdfPath)) {
+      const raw = fs.readFileSync(pdfPath, 'utf8');
+      const text = /\.html?$/i.test(pdfPath) ? stripHtml(raw) : raw;
+      return {
+        backend,
+        source: 'local_text_attachment',
+        item_key: itemKey,
+        attachment_key: primaryPdf?.key || null,
+        pdf_path: pdfPath,
+        file_exists: true,
+        ...this._paginateText(text, { offset, limit: lim }),
+      };
+    }
+
+    // Tier 3: Structured error with attachment diagnostics
     return {
-      error: `No indexed full text found for item ${itemKey}. Ensure the PDF is attached and indexed in Zotero.`,
+      error: `No indexed full text found for item ${itemKey}.`,
+      backend,
+      item_key: itemKey,
+      attachment_key: primaryPdf?.key || null,
+      pdf_path: pdfPath,
+      file_exists: fileExists,
+      attachments,
+      hint: fileExists
+        ? 'The attachment exists on disk; use read_file on pdf_path to inspect it.'
+        : 'Ensure the PDF is attached and accessible locally (supports both storage: and linked attachments: folders).',
     };
   }
 
@@ -1569,7 +2337,33 @@ class ZoteroService {
     return { backend, res };
   }
 
-  async createItem({ itemType = 'journalArticle', title, creators = [], date = '', publicationTitle = '', DOI = '', url = '', abstractNote = '', tags = [], collections = [] }) {
+  async createItem({
+    itemType = 'journalArticle',
+    title,
+    creators = [],
+    date = '',
+    publicationTitle = '',
+    proceedingsTitle = '',
+    bookTitle = '',
+    repository = '',
+    archiveID = '',
+    volume = '',
+    issue = '',
+    pages = '',
+    ISSN = '',
+    ISBN = '',
+    publisher = '',
+    place = '',
+    language = '',
+    numPages = '',
+    shortTitle = '',
+    extra = '',
+    DOI = '',
+    url = '',
+    abstractNote = '',
+    tags = [],
+    collections = [],
+  }) {
     this.assertWriteAllowed('allowCreateItems');
     if (!title) throw new Error('title is required');
     const backend = await this.resolveWriteBackend();
@@ -1601,21 +2395,321 @@ class ZoteroService {
         };
       });
     }
-    if (date) itemPayload.date = date;
-    if (publicationTitle && (backend === 'local_api' || 'publicationTitle' in itemPayload)) {
-      itemPayload.publicationTitle = publicationTitle;
-    }
-    if (DOI && (backend === 'local_api' || 'DOI' in itemPayload)) {
-      itemPayload.DOI = DOI;
-    }
-    if (url) itemPayload.url = url;
-    if (abstractNote) itemPayload.abstractNote = abstractNote;
+
+    const typeAllowedFields = {
+      journalArticle: new Set(['publicationTitle', 'volume', 'issue', 'pages', 'ISSN', 'DOI', 'language', 'shortTitle', 'extra']),
+      conferencePaper: new Set(['proceedingsTitle', 'volume', 'pages', 'publisher', 'place', 'ISBN', 'DOI', 'language', 'shortTitle', 'extra']),
+      preprint: new Set(['repository', 'archiveID', 'DOI', 'language', 'shortTitle', 'extra']),
+      book: new Set(['volume', 'publisher', 'place', 'ISBN', 'numPages', 'language', 'shortTitle', 'extra']),
+      bookSection: new Set(['bookTitle', 'volume', 'pages', 'publisher', 'place', 'ISBN', 'language', 'shortTitle', 'extra']),
+      report: new Set(['pages', 'place', 'language', 'shortTitle', 'extra']),
+      thesis: new Set(['place', 'numPages', 'language', 'shortTitle', 'extra']),
+      webpage: new Set(['language', 'shortTitle', 'extra']),
+    };
+    const allowedSet = typeAllowedFields[itemType];
+    const assignOptional = (field, val) => {
+      if (val === undefined || val === null || val === '') return;
+      if (backend === 'web_api') {
+        if (field in itemPayload) itemPayload[field] = String(val);
+      } else if (!allowedSet || allowedSet.has(field)) {
+        itemPayload[field] = String(val);
+      }
+    };
+
+    if (date) itemPayload.date = String(date);
+    if (url) itemPayload.url = String(url);
+    if (abstractNote) itemPayload.abstractNote = String(abstractNote);
+
+    assignOptional('publicationTitle', publicationTitle);
+    assignOptional('proceedingsTitle', proceedingsTitle || (itemType === 'conferencePaper' ? publicationTitle : ''));
+    assignOptional('bookTitle', bookTitle || (itemType === 'bookSection' ? publicationTitle : ''));
+    assignOptional('repository', repository || (itemType === 'preprint' ? publicationTitle : ''));
+    assignOptional('archiveID', archiveID);
+    assignOptional('volume', volume);
+    assignOptional('issue', issue);
+    assignOptional('pages', pages);
+    assignOptional('ISSN', ISSN);
+    assignOptional('ISBN', ISBN);
+    assignOptional('publisher', publisher);
+    assignOptional('place', place);
+    assignOptional('language', language);
+    assignOptional('numPages', numPages);
+    assignOptional('shortTitle', shortTitle);
+    assignOptional('extra', extra);
+    assignOptional('DOI', DOI);
+
     if (Array.isArray(tags) && tags.length) itemPayload.tags = tags.map((t) => ({ tag: String(t) }));
     if (Array.isArray(collections) && collections.length) itemPayload.collections = collections;
 
     const { res } = await this.writeRequest('/items', { method: 'POST', body: [itemPayload] }, backend);
     const createdKey = res.json?.successful?.['0']?.key || res.json?.success?.['0'] || null;
-    return { ok: true, backend, key: createdKey, response: res.json };
+    return {
+      ok: true,
+      backend,
+      key: createdKey,
+      ...(this.settingsStore.current.includeZoteroLinks && createdKey
+        ? { zotero_uri: `zotero://select/library/items/${createdKey}` }
+        : {}),
+      response: res.json,
+    };
+  }
+
+  _normalizeTitleForDup(title) {
+    return String(title || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ')
+      .trim();
+  }
+
+  async findDuplicateItem(meta, parsed) {
+    const s = this.settingsStore.current;
+    const dataDir = this.getDataDir();
+    const normDoi = String(meta?.DOI || (parsed?.type === 'doi' ? parsed.value : '') || '')
+      .trim()
+      .toLowerCase();
+    const normIsbn = String(meta?.ISBN || (parsed?.type === 'isbn' ? parsed.value : '') || '')
+      .replace(/[\s-]/g, '')
+      .toUpperCase();
+    const arxivToken = parsed?.type === 'arxiv' ? `arxiv:${String(parsed.baseId || parsed.value).toLowerCase()}` : '';
+    const pmidToken = parsed?.type === 'pmid' ? `pmid: ${parsed.value}` : '';
+    const normTitle = this._normalizeTitleForDup(meta?.title || '');
+
+    if (fs.existsSync(path.join(dataDir, 'zotero.sqlite'))) {
+      try {
+        const hit = this.snapshot.withDb(dataDir, s.sqliteSnapshotTtlSeconds, (db) => {
+          const candidates = [];
+          if (normDoi) {
+            const rows = db
+              .prepare(
+                `SELECT i.itemID, i.key
+                 FROM items i
+                 JOIN itemData id ON i.itemID = id.itemID
+                 JOIN fields f ON id.fieldID = f.fieldID
+                 JOIN itemDataValues idv ON id.valueID = idv.valueID
+                 WHERE i.itemID NOT IN (SELECT itemID FROM deletedItems)
+                   AND f.fieldName = 'DOI'
+                   AND lower(trim(idv.value)) = ?
+                 LIMIT 1`,
+              )
+              .all(normDoi);
+            if (rows.length) candidates.push({ id: rows[0].itemID, matched_by: 'DOI' });
+          }
+          if (!candidates.length && normIsbn) {
+            const rows = db
+              .prepare(
+                `SELECT i.itemID, i.key
+                 FROM items i
+                 JOIN itemData id ON i.itemID = id.itemID
+                 JOIN fields f ON id.fieldID = f.fieldID
+                 JOIN itemDataValues idv ON id.valueID = idv.valueID
+                 WHERE i.itemID NOT IN (SELECT itemID FROM deletedItems)
+                   AND f.fieldName = 'ISBN'
+                   AND upper(replace(replace(idv.value, '-', ''), ' ', '')) = ?
+                 LIMIT 1`,
+              )
+              .all(normIsbn);
+            if (rows.length) candidates.push({ id: rows[0].itemID, matched_by: 'ISBN' });
+          }
+          if (!candidates.length && (arxivToken || pmidToken)) {
+            const token = arxivToken || pmidToken;
+            const rows = db
+              .prepare(
+                `SELECT i.itemID, i.key
+                 FROM items i
+                 JOIN itemData id ON i.itemID = id.itemID
+                 JOIN fields f ON id.fieldID = f.fieldID
+                 JOIN itemDataValues idv ON id.valueID = idv.valueID
+                 WHERE i.itemID NOT IN (SELECT itemID FROM deletedItems)
+                   AND f.fieldName IN ('extra', 'archiveID', 'url')
+                   AND lower(idv.value) LIKE ?
+                 LIMIT 1`,
+              )
+              .all(`%${token}%`);
+            if (rows.length) candidates.push({ id: rows[0].itemID, matched_by: parsed.type.toUpperCase() });
+          }
+          if (!candidates.length && normTitle) {
+            const rows = db
+              .prepare(
+                `SELECT i.itemID, idv.value AS title
+                 FROM items i
+                 JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
+                 JOIN itemData id ON i.itemID = id.itemID
+                 JOIN fields f ON id.fieldID = f.fieldID
+                 JOIN itemDataValues idv ON id.valueID = idv.valueID
+                 WHERE i.itemID NOT IN (SELECT itemID FROM deletedItems)
+                   AND it.typeName NOT IN ('attachment', 'note', 'annotation')
+                   AND f.fieldName = 'title'
+                   AND lower(idv.value) LIKE ?
+                 LIMIT 10`,
+              )
+              .all(`%${String(meta.title).slice(0, 40).toLowerCase()}%`);
+            for (const r of rows) {
+              if (this._normalizeTitleForDup(r.title) === normTitle) {
+                candidates.push({ id: r.itemID, matched_by: 'title' });
+                break;
+              }
+            }
+          }
+          if (!candidates.length) return null;
+          const loaded = this.sqliteLoadItems(db, [candidates[0].id]);
+          if (!loaded.length) return null;
+          return {
+            matched_by: candidates[0].matched_by,
+            item: loaded[0],
+          };
+        });
+        if (hit) return hit;
+      } catch {}
+    }
+
+    // Fallback search (e.g. Web API only mode)
+    try {
+      const q = meta?.DOI || parsed?.value || meta?.title;
+      if (q) {
+        const res = await this.search({ query: q, limit: 10 });
+        for (const it of res.items || []) {
+          if (normDoi && String(it.DOI || '').trim().toLowerCase() === normDoi) {
+            return { matched_by: 'DOI', item: it };
+          }
+          if (normTitle && this._normalizeTitleForDup(it.title) === normTitle) {
+            return { matched_by: 'title', item: it };
+          }
+        }
+      }
+    } catch {}
+    return null;
+  }
+
+  async importByIdentifier({
+    identifier = '',
+    identifiers = [],
+    tags = [],
+    collections = [],
+    collection_name = '',
+    allow_duplicates = false,
+    dry_run = false,
+  } = {}) {
+    const rawList = [];
+    if (typeof identifier === 'string' && identifier.trim()) rawList.push(identifier.trim());
+    if (Array.isArray(identifiers)) {
+      for (const id of identifiers) {
+        if (typeof id === 'string' && id.trim()) rawList.push(id.trim());
+      }
+    }
+    const uniqueInputs = [...new Set(rawList)];
+    if (!uniqueInputs.length) {
+      throw new Error('Provide either "identifier" or a non-empty "identifiers" array.');
+    }
+    if (uniqueInputs.length > 20) {
+      throw new Error('At most 20 identifiers can be imported in a single call.');
+    }
+
+    if (!dry_run) {
+      this.assertWriteAllowed('allowCreateItems');
+    }
+
+    const targetCollections = Array.isArray(collections) ? [...collections] : [];
+    let resolvedCollectionName = '';
+    if (collection_name) {
+      const cols = (await this.listCollections()).collections || [];
+      const low = collection_name.toLowerCase();
+      const exact = cols.filter((c) => c.name.toLowerCase() === low);
+      const matches = exact.length ? exact : cols.filter((c) => c.name.toLowerCase().includes(low));
+      if (!matches.length) {
+        throw new Error(`No collection matching name: ${collection_name}`);
+      }
+      if (!targetCollections.includes(matches[0].key)) {
+        targetCollections.push(matches[0].key);
+      }
+      resolvedCollectionName = matches[0].name;
+    }
+
+    const results = [];
+    let importedCount = 0;
+    let duplicateCount = 0;
+    let failedCount = 0;
+
+    for (const rawId of uniqueInputs) {
+      try {
+        const parsed = parseIdentifier(rawId);
+        const meta = await resolveIdentifierMetadata(parsed);
+        const dup = await this.findDuplicateItem(meta, parsed);
+
+        if (dry_run) {
+          results.push({
+            identifier: rawId,
+            identifier_type: parsed.type,
+            status: 'preview',
+            source: meta.source,
+            duplicate: dup
+              ? {
+                  matched_by: dup.matched_by,
+                  existing_key: dup.item.key,
+                  existing_title: dup.item.title,
+                  zotero_uri: dup.item.zotero_uri || `zotero://select/library/items/${dup.item.key}`,
+                }
+              : null,
+            metadata: {
+              ...meta,
+              tags,
+              collections: targetCollections,
+            },
+          });
+          continue;
+        }
+
+        if (dup && !allow_duplicates) {
+          duplicateCount++;
+          results.push({
+            identifier: rawId,
+            identifier_type: parsed.type,
+            status: 'duplicate',
+            matched_by: dup.matched_by,
+            existing_key: dup.item.key,
+            existing_title: dup.item.title,
+            zotero_uri: dup.item.zotero_uri || `zotero://select/library/items/${dup.item.key}`,
+          });
+          continue;
+        }
+
+        const created = await this.createItem({
+          ...meta,
+          tags,
+          collections: targetCollections,
+        });
+        importedCount++;
+        results.push({
+          identifier: rawId,
+          identifier_type: parsed.type,
+          status: 'imported',
+          source: meta.source,
+          backend: created.backend,
+          key: created.key,
+          title: meta.title,
+          itemType: meta.itemType,
+          DOI: meta.DOI || '',
+          zotero_uri: created.zotero_uri || (created.key ? `zotero://select/library/items/${created.key}` : undefined),
+        });
+      } catch (err) {
+        failedCount++;
+        results.push({
+          identifier: rawId,
+          status: 'failed',
+          error: err?.message || String(err),
+        });
+      }
+    }
+
+    return {
+      ok: failedCount < uniqueInputs.length,
+      dry_run: Boolean(dry_run),
+      ...(resolvedCollectionName ? { resolved_collection: resolvedCollectionName } : {}),
+      total: uniqueInputs.length,
+      imported: importedCount,
+      duplicates: duplicateCount,
+      failed: failedCount,
+      results,
+    };
   }
 
   async updateItem({ item_key, fields = {} }) {
@@ -1718,13 +2812,128 @@ class ZoteroService {
     return { ok: true, backend, key: item_key, trashed: true };
   }
 
+  async checkForUpdates({ force = false } = {}) {
+    const now = Date.now();
+    if (!force && this._updateCache && now - this._updateCacheAt < 5 * 60 * 1000) {
+      return this._updateCache;
+    }
+    const checkedAt = new Date().toISOString();
+    const ghHeaders = {
+      Accept: 'application/vnd.github+json',
+      'User-Agent': `agy-zotero/${SERVER_VERSION}`,
+    };
+
+    const buildComparison = (latestVersion, extra = {}) => {
+      const cmp = compareSemver(latestVersion, SERVER_VERSION);
+      const status = cmp > 0 ? 'update_available' : cmp === 0 ? 'up_to_date' : 'ahead_of_remote';
+      const result = {
+        ok: true,
+        status,
+        has_update: cmp > 0,
+        current_version: SERVER_VERSION,
+        latest_version: latestVersion,
+        repo_url: GITHUB_REPO_URL,
+        checked_at: checkedAt,
+        ...extra,
+      };
+      if (cmp > 0) {
+        result.update_hint =
+          process.platform === 'win32'
+            ? 'Run `git pull` in your agy-zotero folder and execute `.\\install.ps1`.'
+            : 'Run `git pull` in your agy-zotero folder and execute `bash ./install.sh`.';
+      }
+      this._updateCache = result;
+      this._updateCacheAt = now;
+      return result;
+    };
+
+    try {
+      const rel = await fetchJson(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
+        headers: ghHeaders,
+        timeoutMs: 6000,
+      });
+      if (rel.ok && rel.json?.tag_name) {
+        const latest = String(rel.json.tag_name).replace(/^v/i, '');
+        return buildComparison(latest, {
+          source: 'github_release',
+          release_name: rel.json.name || rel.json.tag_name,
+          release_url: rel.json.html_url || `${GITHUB_REPO_URL}/releases`,
+          published_at: rel.json.published_at || '',
+          release_notes: String(rel.json.body || '').slice(0, 1200),
+        });
+      }
+      if (rel.status && rel.status !== 404) {
+        throw new Error(`GitHub Releases API returned HTTP ${rel.status}`);
+      }
+
+      const tagsRes = await fetchJson(`https://api.github.com/repos/${GITHUB_REPO}/tags?per_page=10`, {
+        headers: ghHeaders,
+        timeoutMs: 6000,
+      });
+      if (tagsRes.ok && Array.isArray(tagsRes.json) && tagsRes.json.length) {
+        const semverTags = tagsRes.json
+          .map((t) => String(t?.name || ''))
+          .filter((name) => parseSemver(name) !== null)
+          .sort((a, b) => compareSemver(b, a));
+        if (semverTags.length) {
+          const latest = semverTags[0].replace(/^v/i, '');
+          return buildComparison(latest, {
+            source: 'github_tag',
+            release_name: semverTags[0],
+            release_url: `${GITHUB_REPO_URL}/tags`,
+          });
+        }
+      }
+
+      const rawPlugin = await fetchJson(`https://raw.githubusercontent.com/${GITHUB_REPO}/main/plugin.json`, {
+        headers: { Accept: 'application/json', 'User-Agent': `agy-zotero/${SERVER_VERSION}` },
+        timeoutMs: 6000,
+      });
+      if (rawPlugin.ok && rawPlugin.json?.version) {
+        return buildComparison(String(rawPlugin.json.version).trim(), {
+          source: 'github_main_plugin_json',
+          release_url: GITHUB_REPO_URL,
+        });
+      }
+
+      const notPublished = {
+        ok: true,
+        status: 'not_published',
+        has_update: false,
+        current_version: SERVER_VERSION,
+        latest_version: null,
+        source: 'none',
+        repo_url: GITHUB_REPO_URL,
+        release_url: `${GITHUB_REPO_URL}/releases`,
+        checked_at: checkedAt,
+      };
+      this._updateCache = notPublished;
+      this._updateCacheAt = now;
+      return notPublished;
+    } catch (err) {
+      return {
+        ok: false,
+        status: 'error',
+        has_update: false,
+        current_version: SERVER_VERSION,
+        latest_version: null,
+        repo_url: GITHUB_REPO_URL,
+        release_url: `${GITHUB_REPO_URL}/releases`,
+        error: String(err?.message || err),
+        checked_at: checkedAt,
+      };
+    }
+  }
+
   async testConnection({ localApiUrl = '', zoteroDataDir = '', webApiKey = '' } = {}) {
     const s = this.settingsStore.current;
     const probe = await this.probeLocalApi(localApiUrl || s.localApiUrl);
     const detectedDir = detectZoteroDataDir(zoteroDataDir || s.zoteroDataDir);
     const sqliteAvailable = fs.existsSync(path.join(detectedDir, 'zotero.sqlite'));
     const keyToTest = (webApiKey || s.webApiKey || '').trim();
-    const webApi = keyToTest ? await verifyWebApiKey(keyToTest) : { valid: false, reason: 'Not configured' };
+    const webApi = keyToTest
+      ? await verifyWebApiKey(keyToTest)
+      : { valid: false, reasonCode: 'not_configured', reason: 'Not configured' };
     const status = await this.status();
     return {
       localApi: {
@@ -1837,12 +3046,21 @@ const TOOLS = [
   },
   {
     name: 'zotero_get_fulltext',
-    description: 'Retrieve indexed full text of a paper or attachment from Zotero.',
+    description:
+      'Retrieve full text of a paper or attachment from Zotero. Supports Zotero indexed full text, unindexed local PDF extraction fallback (both storage: and linked attachments:), character offset pagination, and page-range extraction.',
     inputSchema: {
       type: 'object',
       properties: {
         item_key: { type: 'string', description: 'Zotero item key or attachment key' },
         max_chars: { type: 'integer', description: 'Maximum characters to return (default from settings)' },
+        offset: { type: 'integer', description: 'Character offset for reading subsequent chunks of long documents (default 0)', default: 0 },
+        start_page: { type: 'integer', description: '1-based start page for PDF extraction mode' },
+        end_page: { type: 'integer', description: '1-based end page for PDF extraction mode' },
+        prefer_pdf_extraction: {
+          type: 'boolean',
+          description: 'Bypass Zotero cache and extract directly from the local PDF with page markers',
+          default: false,
+        },
       },
       required: ['item_key'],
       additionalProperties: false,
@@ -1881,6 +3099,17 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'zotero_check_update',
+    description: 'Check GitHub (RhLiu1999/agy-zotero) for newer releases or updates to the agy-zotero plugin.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        force: { type: 'boolean', description: 'Bypass 5-minute cache and check GitHub immediately', default: false },
+      },
+      additionalProperties: false,
+    },
+  },
   // ---- Write tools (gated by Read-Write mode + granular permissions) ----
   {
     name: 'zotero_create_item',
@@ -1893,6 +3122,21 @@ const TOOLS = [
         creators: { type: 'array', items: { type: ['string', 'object'] } },
         date: { type: 'string' },
         publicationTitle: { type: 'string' },
+        proceedingsTitle: { type: 'string' },
+        bookTitle: { type: 'string' },
+        repository: { type: 'string' },
+        archiveID: { type: 'string' },
+        volume: { type: 'string' },
+        issue: { type: 'string' },
+        pages: { type: 'string' },
+        ISSN: { type: 'string' },
+        ISBN: { type: 'string' },
+        publisher: { type: 'string' },
+        place: { type: 'string' },
+        language: { type: 'string' },
+        numPages: { type: 'string' },
+        shortTitle: { type: 'string' },
+        extra: { type: 'string' },
         DOI: { type: 'string' },
         url: { type: 'string' },
         abstractNote: { type: 'string' },
@@ -1900,6 +3144,28 @@ const TOOLS = [
         collections: { type: 'array', items: { type: 'string' } },
       },
       required: ['title'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'zotero_import_by_identifier',
+    description:
+      'Resolve scholarly metadata from DOI, arXiv ID, PMID, PMCID, or ISBN (single or batch up to 20), check for duplicates in Zotero, and optionally import into your library (requires Read-Write mode and allowCreateItems unless dry_run=true).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        identifier: { type: 'string', description: 'Single DOI, arXiv ID/URL, PMID, PMCID, or ISBN' },
+        identifiers: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Batch list of identifiers (max 20)',
+        },
+        tags: { type: 'array', items: { type: 'string' }, description: 'Tags to apply to imported items' },
+        collections: { type: 'array', items: { type: 'string' }, description: 'Target Zotero collection keys' },
+        collection_name: { type: 'string', description: 'Optional target collection name to resolve automatically' },
+        allow_duplicates: { type: 'boolean', description: 'Import even if a matching item already exists', default: false },
+        dry_run: { type: 'boolean', description: 'Only resolve metadata and check duplicates without writing to Zotero', default: false },
+      },
       additionalProperties: false,
     },
   },
@@ -1990,12 +3256,20 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     _meta: { ui: { visibility: ['app'] } },
   },
+  {
+    name: 'zotero_app_check_update',
+    description: 'App-only tool: check GitHub for plugin updates.',
+    inputSchema: { type: 'object', additionalProperties: true },
+    _meta: { ui: { visibility: ['app'] } },
+  },
 ];
 
 async function buildAppSettingsPayload(service) {
   const s = service.settingsStore.current;
   const status = await service.status();
   return {
+    pluginVersion: SERVER_VERSION,
+    repoUrl: GITHUB_REPO_URL,
     settings: redactSettingsForModel(s),
     hasWebApiKey: Boolean(s.webApiKey),
     webApiKeyMasked: maskSecret(s.webApiKey),
@@ -2036,13 +3310,17 @@ async function dispatchTool(service, name, args) {
     case 'zotero_get_notes_and_annotations':
       return await service.getNotesAndAnnotations(args || {});
     case 'zotero_get_fulltext':
-      return await service.getFulltext(args.item_key, args.max_chars);
+      return await service.getFulltext(args.item_key, args || {});
     case 'zotero_recent_items':
       return await service.recentItems(args || {});
     case 'zotero_export_bibtex':
       return await service.exportCitations(args.item_keys || [], args.format);
+    case 'zotero_check_update':
+      return await service.checkForUpdates(args || {});
     case 'zotero_create_item':
       return await service.createItem(args || {});
+    case 'zotero_import_by_identifier':
+      return await service.importByIdentifier(args || {});
     case 'zotero_update_item':
       return await service.updateItem(args || {});
     case 'zotero_add_note':
@@ -2068,6 +3346,8 @@ async function dispatchTool(service, name, args) {
       service.settingsStore.reset();
       return await buildAppSettingsPayload(service);
     }
+    case 'zotero_app_check_update':
+      return await service.checkForUpdates({ force: args?.force !== false });
     default:
       throw new Error(`Unknown tool: ${name}`);
   }

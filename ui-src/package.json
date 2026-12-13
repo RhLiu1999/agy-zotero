@@ -8,6 +8,7 @@
   },
   "devDependencies": {
     "@modelcontextprotocol/ext-apps": "^1.2.2",
-    "esbuild": "^0.25.0"
+    "esbuild": "^0.25.0",
+    "unpdf": "^0.12.1"
   }
 }

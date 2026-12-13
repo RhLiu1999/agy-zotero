@@ -31,12 +31,14 @@ Use the `zotero_local` MCP server tools (prefixed with `zotero_`) to interact wi
 - `zotero_get_collection_items`: List items inside a collection by `collection_key` or `collection_name`.
 - `zotero_list_tags`: List tags sorted by item count (supports `query` filter).
 - `zotero_get_notes_and_annotations`: Get notes and PDF annotations for an `item_key`, or search across all notes and annotations with `query`.
-- `zotero_get_fulltext`: Retrieve indexed full text for a paper or attachment (`item_key`), with `max_chars` control.
+- `zotero_get_fulltext`: Retrieve full text for a paper or attachment (`item_key`), with `max_chars`, `offset` character pagination, `start_page`/`end_page` page-range extraction, and automatic local PDF extraction fallback (both `storage:` and linked `attachments:` files) when unindexed.
 - `zotero_recent_items`: List the most recently added or modified items.
 - `zotero_export_bibtex`: Export formatted citations (`bibtex`, `apa`, `ieee`, or `gbt7714`) for one or more `item_keys`.
+- `zotero_check_update`: Check GitHub (`RhLiu1999/agy-zotero`) for newer plugin releases.
 
 ### Write Tools (Require Read-Write Mode + Granular Permission + Local Zotero 10 Auth or Web API v3)
 - `zotero_create_item`: Create a new Zotero item (`allowCreateItems`).
+- `zotero_import_by_identifier`: Resolve metadata from DOI, arXiv ID/URL, PMID, PMCID, or ISBN (single or batch up to 20), check for duplicates, and import (`allowCreateItems`, or `dry_run=true` for read-only preview).
 - `zotero_update_item`: Update metadata fields on an existing item (`allowEditMetadata`).
 - `zotero_add_note`: Add a child or standalone note (`allowManageNotes`).
 - `zotero_manage_tags_and_collections`: Add/remove tags, organize item collections, or create new collections (`allowManageTagsAndCollections`).
@@ -46,6 +48,8 @@ Use the `zotero_local` MCP server tools (prefixed with `zotero_`) to interact wi
 
 1. For literature discovery, start with `zotero_search` or `zotero_list_collections` + `zotero_get_collection_items`.
 2. Drill into papers with `zotero_get_item`, prioritizing the user's own notes and PDF annotations before calling `zotero_get_fulltext`.
-3. Use `zotero_export_bibtex` for citations (`bibtex`, `apa`, `ieee`, `gbt7714`).
-4. Include `zotero://select/library/items/<key>` links when presenting items so the user can jump straight to them in Zotero.
-5. If a write tool is requested while in Read-Only mode or before write authorization is configured, call `zotero_open_settings` so the user can authorize Zotero 10 locally or enter a Web API Key privately in the UI.
+3. For long papers, paginate `zotero_get_fulltext` using `next_offset` (`offset`) or read specific sections with `start_page`/`end_page`. If `zotero_get_fulltext` returns `is_scanned_pdf: true` or a `pdf_path` with `file_exists: true` when extraction fails, use `read_file` on `pdf_path` directly to inspect the PDF visually.
+4. Use `zotero_import_by_identifier` when the user wants to add papers by DOI, arXiv, PMID, PMCID, or ISBN (supports `dry_run: true` preview before writing).
+5. Use `zotero_export_bibtex` for citations (`bibtex`, `apa`, `ieee`, `gbt7714`).
+6. Include `zotero://select/library/items/<key>` links when presenting items so the user can jump straight to them in Zotero.
+7. If a write tool is requested while in Read-Only mode or before write authorization is configured, call `zotero_open_settings` so the user can authorize Zotero 10 locally or enter a Web API Key privately in the UI.

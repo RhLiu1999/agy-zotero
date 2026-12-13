@@ -41,8 +41,8 @@ const I18N = {
     toastLocalAuthed: 'Zotero 10 本地写授权成功！（始终允许）',
     toastLocalSingleUse: '已获取单次本地写密钥（用完即失效；建议下次选择「始终允许」）',
     toastLocalCleared: '点击保存后将清除本地写授权密钥',
-    permCreate: '允许新建条目 (zotero_create_item)',
-    permCreateSub: '向文献库添加新论文、预印本、网页等条目',
+    permCreate: '允许新建与导入条目 (zotero_create_item / zotero_import_by_identifier)',
+    permCreateSub: '手动添加文献或通过 DOI / arXiv / PMID / ISBN 一键导入',
     permEdit: '允许编辑元数据 (zotero_update_item)',
     permEditSub: '更新标题、DOI、年份、摘要、作者等字段',
     permNotes: '允许添加笔记 (zotero_add_note)',
@@ -95,6 +95,26 @@ const I18N = {
     toastClearedKey: '点击保存后将清除已存储的 API Key',
     diagOk: '可用',
     diagFail: '不可用',
+    diagNotConfigured: '未配置',
+    diagMissingKey: '未配置 API Key',
+    loading: '正在加载 Zotero 设置...',
+    retryBtn: '重试',
+    notDetected: '未检测到',
+    errNoPayload: 'zotero_app_get_settings 未返回有效设置数据。',
+    errSaveFailed: '保存设置失败',
+    errUnexpectedSave: '保存设置时返回了意外响应。',
+    errLocalAuthFailed: 'Zotero 10 本地写授权失败',
+    errInitPrefix: '初始化 Zotero 设置界面失败：',
+    checkUpdateBtn: '检查更新',
+    checkingUpdate: '检查中...',
+    updateUpToDate: '当前已是最新版本 (v{ver})',
+    updateAhead: '当前开发版本领先于远程发布 (v{ver} > v{latest})',
+    updateAvailable: '发现新版本 v{latest}（当前 v{current}）',
+    updateNotPublished: 'GitHub 仓库尚未发布正式 Release（当前开发版本 v{ver}）',
+    updateError: '检查更新失败：{err}',
+    updateOpenRelease: '前往 GitHub 查看 / 下载',
+    updateOpenRepo: '打开 GitHub 仓库',
+    updateHintText: '在仓库目录运行 git pull 后执行安装脚本（Windows: .\\install.ps1；macOS/Linux: bash ./install.sh）即可更新。',
   },
   en: {
     title: 'Zotero Plugin Settings',
@@ -132,8 +152,8 @@ const I18N = {
     toastLocalAuthed: 'Local Zotero 10 write access authorized (Always Allow)!',
     toastLocalSingleUse: 'Obtained single-use key (consumes after 1 write; choose "Always Allow" next time)',
     toastLocalCleared: 'Local write key will be cleared when you click Save',
-    permCreate: 'Allow Creating Items (zotero_create_item)',
-    permCreateSub: 'Create journal articles, preprints, webpages, etc.',
+    permCreate: 'Allow Creating & Importing Items (zotero_create_item / zotero_import_by_identifier)',
+    permCreateSub: 'Add items manually or import by DOI / arXiv / PMID / ISBN.',
     permEdit: 'Allow Editing Metadata (zotero_update_item)',
     permEditSub: 'Update title, DOI, date, abstract, or creators',
     permNotes: 'Allow Adding Notes (zotero_add_note)',
@@ -153,7 +173,7 @@ const I18N = {
     dataDirInput: 'Zotero Data Directory (blank = auto-detect)',
     dataDirHint: 'Auto-detected path: ',
     snapshotTtl: 'SQLite Snapshot Cache TTL (seconds, 3–300)',
-    webApiTitle: 'Zotero Web API v3 (Required for Writes)',
+    webApiTitle: 'Zotero Web API v3 (Read-Write / Cloud Fallback)',
     webApiDesc: 'Stored locally in plugin data. The API key is redacted from all model-visible tool outputs.',
     webApiKey: 'Zotero Web API Key',
     keyConfiguredPlaceholder: 'Configured ({masked}), leave blank to keep',
@@ -186,6 +206,26 @@ const I18N = {
     toastClearedKey: 'API key will be cleared when you click Save',
     diagOk: 'Available',
     diagFail: 'Unavailable',
+    diagNotConfigured: 'Not configured',
+    diagMissingKey: 'Missing API Key',
+    loading: 'Loading Zotero Settings...',
+    retryBtn: 'Retry',
+    notDetected: 'Not detected',
+    errNoPayload: 'No settings payload returned by zotero_app_get_settings.',
+    errSaveFailed: 'Save failed',
+    errUnexpectedSave: 'Unexpected response while saving settings.',
+    errLocalAuthFailed: 'Local authorization failed',
+    errInitPrefix: 'Failed to initialize Zotero Settings UI: ',
+    checkUpdateBtn: 'Check Updates',
+    checkingUpdate: 'Checking...',
+    updateUpToDate: 'You are on the latest version (v{ver})',
+    updateAhead: 'Current dev version is ahead of remote release (v{ver} > v{latest})',
+    updateAvailable: 'Update available: v{latest} (current v{current})',
+    updateNotPublished: 'No formal GitHub release published yet (current dev version v{ver})',
+    updateError: 'Update check failed: {err}',
+    updateOpenRelease: 'View / Download on GitHub',
+    updateOpenRepo: 'Open GitHub Repository',
+    updateHintText: 'Run git pull in your repo folder and execute .\\install.ps1 (Windows) or bash ./install.sh (macOS/Linux) to update.',
   },
 };
 
@@ -193,10 +233,14 @@ const app = new App({ name: 'Zotero Settings', version: '1.0.0' }, {});
 
 let state = {
   lang: 'en',
+  pluginVersion: '1.0.0',
+  repoUrl: 'https://github.com/RhLiu1999/agy-zotero',
   loading: true,
   initError: null,
   saving: false,
   testing: false,
+  checkingUpdate: false,
+  updateInfo: null,
   authorizingLocal: false,
   dirty: false,
   showKey: false,
@@ -256,6 +300,8 @@ function extractPayload(res) {
 function hydrateFromServerPayload(payload) {
   if (!payload || !payload.settings) return;
   const s = payload.settings;
+  if (payload.pluginVersion) state.pluginVersion = payload.pluginVersion;
+  if (payload.repoUrl) state.repoUrl = payload.repoUrl;
   state.form = {
     accessMode: s.accessMode || 'read_only',
     permissions: {
@@ -326,7 +372,7 @@ async function loadSettings() {
     if (payload?.settings) {
       hydrateFromServerPayload(payload);
     } else if (!state.form) {
-      state.initError = res?.content?.[0]?.text || 'No settings payload returned by zotero_app_get_settings.';
+      state.initError = res?.content?.[0]?.text || (I18N[state.lang] || I18N.en).errNoPayload;
     }
   } catch (err) {
     const msg = String(err?.message || err);
@@ -358,12 +404,12 @@ async function saveSettings() {
     const res = await app.callServerTool({ name: 'zotero_app_save_settings', arguments: args });
     const payload = extractPayload(res);
     if (res?.isError) {
-      showToast('danger', res.content?.[0]?.text || 'Save failed');
+      showToast('danger', res.content?.[0]?.text || I18N[state.lang].errSaveFailed);
     } else if (payload?.settings) {
       hydrateFromServerPayload(payload);
       showToast('success', I18N[state.lang].toastSaved);
     } else {
-      showToast('danger', 'Unexpected response while saving settings.');
+      showToast('danger', I18N[state.lang].errUnexpectedSave);
     }
   } catch (err) {
     showToast('danger', String(err?.message || err));
@@ -403,7 +449,7 @@ async function authorizeLocal() {
     });
     const payload = extractPayload(res);
     if (res?.isError) {
-      showToast('danger', res.content?.[0]?.text || 'Local authorization failed');
+      showToast('danger', res.content?.[0]?.text || I18N[state.lang].errLocalAuthFailed);
     } else if (payload?.settings) {
       hydrateFromServerPayload(payload);
       const remembered = payload.localAuthResult?.remember ?? payload.localApiKeyRemember;
@@ -452,16 +498,92 @@ async function testConnection() {
   }
 }
 
+async function checkUpdate() {
+  if (state.checkingUpdate) return;
+  state.checkingUpdate = true;
+  render();
+  try {
+    const res = await app.callServerTool({ name: 'zotero_app_check_update', arguments: { force: true } });
+    const sc = extractPayload(res);
+    if (sc) {
+      state.updateInfo = sc;
+    } else {
+      state.updateInfo = {
+        ok: false,
+        status: 'error',
+        error: res?.content?.[0]?.text || 'Empty response',
+      };
+    }
+  } catch (err) {
+    state.updateInfo = {
+      ok: false,
+      status: 'error',
+      error: String(err?.message || err),
+    };
+  } finally {
+    state.checkingUpdate = false;
+    render();
+  }
+}
+
+function renderUpdateBanner(t, canOpenLinks) {
+  const u = state.updateInfo;
+  if (!u) return '';
+  let cls = 'alert-info';
+  let text = '';
+  const targetUrl = u.release_url || u.repo_url || state.repoUrl;
+  const ver = u.current_version || state.pluginVersion;
+
+  if (u.status === 'update_available') {
+    cls = 'alert-warning';
+    text = t.updateAvailable
+      .replace('{latest}', u.latest_version || '?')
+      .replace('{current}', ver);
+  } else if (u.status === 'up_to_date') {
+    cls = 'alert-success';
+    text = t.updateUpToDate.replace('{ver}', ver);
+  } else if (u.status === 'ahead_of_remote') {
+    cls = 'alert-info';
+    text = t.updateAhead
+      .replace('{ver}', ver)
+      .replace('{latest}', u.latest_version || '?');
+  } else if (u.status === 'not_published') {
+    cls = 'alert-info';
+    text = t.updateNotPublished.replace('{ver}', ver);
+  } else {
+    cls = 'alert-danger';
+    text = t.updateError.replace('{err}', u.error || t.diagFail);
+  }
+
+  const linkLabel = u.status === 'update_available' ? t.updateOpenRelease : t.updateOpenRepo;
+  const linkEl = canOpenLinks
+    ? `<button type="button" class="btn-link" id="btn-open-update-url" data-url="${escapeHtml(targetUrl)}">${escapeHtml(linkLabel)}</button>`
+    : `<span class="mono">${escapeHtml(targetUrl)}</span>`;
+
+  return `
+    <div class="alert ${cls}" style="display:flex;flex-direction:column;gap:4px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <span>${escapeHtml(text)}</span>
+        ${linkEl}
+      </div>
+      ${u.status === 'update_available' ? `<div style="font-size:11.5px;opacity:0.9;">${escapeHtml(t.updateHintText)}</div>` : ''}
+      ${u.status === 'update_available' && u.release_notes ? `<div style="font-size:11.5px;white-space:pre-wrap;opacity:0.9;">${escapeHtml(u.release_notes)}</div>` : ''}
+    </div>
+  `;
+}
+
 function render() {
   const root = document.getElementById('root');
   if (!root) return;
   const t = I18N[state.lang] || I18N.en;
+  document.documentElement.lang = state.lang;
+  document.title = t.title;
 
   if (state.initError && !state.form) {
     root.innerHTML = `
       <div class="card">
         <div class="alert alert-danger">${escapeHtml(state.initError)}</div>
-        <div><button type="button" class="btn btn-primary" id="btn-retry-init">Retry / 重试</button></div>
+        <div><button type="button" class="btn btn-primary" id="btn-retry-init">${escapeHtml(t.retryBtn)}</button></div>
       </div>
     `;
     document.getElementById('btn-retry-init')?.addEventListener('click', loadSettings);
@@ -469,7 +591,7 @@ function render() {
   }
 
   if (state.loading || !state.form) {
-    root.innerHTML = `<div class="card"><div style="padding:18px;text-align:center;color:var(--text-secondary);">Loading Zotero Settings...</div></div>`;
+    root.innerHTML = `<div class="card"><div style="padding:18px;text-align:center;color:var(--text-secondary);">${escapeHtml(t.loading)}</div></div>`;
     return;
   }
 
@@ -510,13 +632,17 @@ function render() {
           <p class="card-desc">${escapeHtml(t.dataDirLabel)}: <span class="mono">${escapeHtml(st.data_dir || state.detectedDataDir || '-')}</span></p>
         </div>
         <div class="badges">
+          <span class="badge badge-neutral">v${escapeHtml(state.pluginVersion)}</span>
           <span class="badge badge-info">${escapeHtml(backendLabel)}</span>
           ${st.zotero_version ? `<span class="badge badge-neutral">Zotero ${escapeHtml(st.zotero_version)}</span>` : ''}
           <span class="badge ${isRW ? 'badge-warning' : 'badge-success'}">${escapeHtml(isRW ? t.modeRW : t.modeRO)}</span>
           ${st.local_api_supports_write ? `<span class="badge ${isLocalAuthed ? (state.localApiKeyRemember ? 'badge-success' : 'badge-warning') : 'badge-neutral'}">${escapeHtml(isLocalAuthed ? (state.localApiKeyRemember ? t.localAuthAuthorized : t.localAuthSingleUse) : t.localAuthUnauthorized)}</span>` : ''}
           <button type="button" class="btn" id="btn-test" ${state.testing ? 'disabled' : ''}>${escapeHtml(state.testing ? t.testing : t.testBtn)}</button>
+          <button type="button" class="btn" id="btn-check-update" ${state.checkingUpdate ? 'disabled' : ''}>${escapeHtml(state.checkingUpdate ? t.checkingUpdate : t.checkUpdateBtn)}</button>
         </div>
       </div>
+
+      ${renderUpdateBanner(t, canOpenLinks)}
 
       <div class="stats-grid">
         <div class="stat-box"><div class="stat-value">${counts.top_level_items ?? '-'}</div><div class="stat-label">${escapeHtml(t.statItems)}</div></div>
@@ -536,13 +662,21 @@ function render() {
             <div class="mono" style="margin-top:4px;color:var(--text-secondary);">${escapeHtml(state.diagnostics.localApi?.url || '')}</div>
           </div>
           <div class="diag-item">
-            <strong>SQLite Snapshot:</strong>
+            <strong>${escapeHtml(t.backendSqlite)}:</strong>
             <span class="badge ${state.diagnostics.sqlite?.available ? 'badge-success' : 'badge-danger'}">${escapeHtml(state.diagnostics.sqlite?.available ? t.diagOk : t.diagFail)}</span>
             <div class="mono" style="margin-top:4px;color:var(--text-secondary);">${escapeHtml(state.diagnostics.sqlite?.dataDir || '')}</div>
           </div>
           <div class="diag-item">
             <strong>Web API v3:</strong>
-            <span class="badge ${state.diagnostics.webApi?.valid ? 'badge-success' : 'badge-neutral'}">${escapeHtml(state.diagnostics.webApi?.valid ? `${t.diagOk} (${state.diagnostics.webApi.username || state.diagnostics.webApi.userID})` : (state.diagnostics.webApi?.reason || t.diagFail))}</span>
+            <span class="badge ${state.diagnostics.webApi?.valid ? 'badge-success' : 'badge-neutral'}">${escapeHtml(
+              state.diagnostics.webApi?.valid
+                ? `${t.diagOk} (${state.diagnostics.webApi.username || state.diagnostics.webApi.userID})`
+                : state.diagnostics.webApi?.reasonCode === 'not_configured'
+                  ? t.diagNotConfigured
+                  : state.diagnostics.webApi?.reasonCode === 'missing_key'
+                    ? t.diagMissingKey
+                    : state.diagnostics.webApi?.reason || t.diagFail,
+            )}</span>
           </div>
         </div>
       ` : ''}
@@ -579,7 +713,7 @@ function render() {
               ${escapeHtml(
                 st.local_api_supports_write
                   ? t.localAuthSupported.replace('{ver}', st.zotero_version || '10+')
-                  : t.localAuthUnsupported.replace('{ver}', st.zotero_version || 'N/A')
+                  : t.localAuthUnsupported.replace('{ver}', st.zotero_version || t.notDetected)
               )}
             </div>
           </div>
@@ -836,6 +970,13 @@ function bindEvents() {
     showToast('info', I18N[state.lang].toastLocalCleared);
   });
   document.getElementById('btn-test')?.addEventListener('click', testConnection);
+  document.getElementById('btn-check-update')?.addEventListener('click', checkUpdate);
+  document.getElementById('btn-open-update-url')?.addEventListener('click', async (ev) => {
+    const url = ev.currentTarget?.getAttribute('data-url') || state.repoUrl;
+    try {
+      await app.openLink({ url });
+    } catch {}
+  });
   document.getElementById('btn-verify-id')?.addEventListener('click', testConnection);
   document.getElementById('btn-save')?.addEventListener('click', saveSettings);
   document.getElementById('btn-reset')?.addEventListener('click', resetSettings);
@@ -864,6 +1005,7 @@ app.onhostcontextchanged = (ctx) => {
 })().catch((err) => {
   const root = document.getElementById('root');
   if (root) {
-    root.innerHTML = `<div class="alert alert-danger">Failed to initialize Zotero Settings UI: ${escapeHtml(err?.message || err)}</div>`;
+    const t = I18N[state.lang] || I18N.en;
+    root.innerHTML = `<div class="alert alert-danger">${escapeHtml(t.errInitPrefix)}${escapeHtml(err?.message || err)}</div>`;
   }
 });
