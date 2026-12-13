@@ -1,0 +1,13 @@
+{
+  "name": "zotero-settings-ui",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.2.2",
+    "esbuild": "^0.25.0"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "zotero",
+  "displayName": "Zotero",
+  "version": "1.0.0",
+  "description": "Zero-dependency agy-node Zotero plugin for Antigravity with Local API (including Zotero 10+ native local writes), read-only SQLite snapshot fallback, Web API v3 support, and an interactive Settings UI.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 Zotero 插件设置面板，查看连接状态与读写权限",
+    "搜索我 Zotero 文献库中最近添加的 10 篇论文并总结主题",
+    "查找 Zotero 中某篇文献的笔记、PDF 批注并导出 BibTeX"
+  ]
+}

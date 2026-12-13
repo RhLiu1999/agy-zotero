@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "zotero_local": {
+      "command": "agy-node",
+      "args": [
+        "--no-warnings",
+        "${PLUGIN_ROOT}/scripts/zotero_mcp_server.mjs",
+        "--data-dir=${PLUGIN_DATA}"
+      ]
+    }
+  }
+}
